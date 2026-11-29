@@ -253,3 +253,79 @@ jobs:
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key)=\(.value.result)"'
           echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+
+  promote-dev:
+    name: promote-dev
+    # ADR-0017: automated DEV promotion. The bot opens a digest PR in kaveri-gitops; the validate check gates auto-merge.
+    needs: [release-digests, ci-gate]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: gitops-promotion
+    permissions:
+      contents: read
+    concurrency:
+      group: promote-dev
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-digests
+          path: release
+      - name: Mint short-lived kaveri-gitops token (GitHub App)
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: kaveri-gitops
+      - name: Open digest-promotion PR in kaveri-gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITOPS_REPO: ${{ vars.GITOPS_REPO }}
+          OVERLAY: apps/boutique/overlays/dev/kustomization.yaml
+          SRC_REPO: ${{ github.repository }}
+          SRC_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="${SRC_SHA:0:12}"; branch="promote/dev-${short}"
+          if gh api "repos/${GITOPS_REPO}/git/ref/heads/${branch}" >/dev/null 2>&1; then
+            echo "Branch ${branch} already exists - promotion already opened"; exit 0
+          fi
+          main_sha=$(gh api "repos/${GITOPS_REPO}/git/ref/heads/main" --jq .object.sha)
+          gh api "repos/${GITOPS_REPO}/contents/${OVERLAY}?ref=main" > current.json
+          jq -r .content current.json | base64 -d > kustomization.yaml
+          blob_sha=$(jq -r .sha current.json)
+          rows=""
+          while IFS=$'\t' read -r svc img dig; do
+            [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid digest for ${svc}"; exit 1; }
+            old=$(awk -v img="$img" '{l=$0; sub(/^[ \t]+/,"",l)} l=="newName: " img {h=1; next} h && l ~ /^digest:/ {print $2; exit}' kustomization.yaml)
+            if [[ -z "$old" ]]; then echo "skip ${svc}: not in DEV overlay"; continue; fi
+            if [[ "$old" == "$dig" ]]; then echo "unchanged ${svc}"; continue; fi
+            awk -v img="$img" -v dig="$dig" '{l=$0; sub(/^[ \t]+/,"",l)} l=="newName: " img {h=1; print; next} h && l ~ /^digest:/ {sub(/sha256:[0-9a-f]+/, dig); h=0} {print}' kustomization.yaml > k.tmp
+            mv k.tmp kustomization.yaml
+            rows+="| ${svc} | \`${old:7:12}\` | \`${dig:7:12}\` |"$'\n'
+          done < <(jq -r '.[] | [.service, .image, .digest] | @tsv' release/release-digests.json)
+          if [[ -z "$rows" ]]; then echo "No digest changes for DEV - nothing to promote"; exit 0; fi
+          gh api -X POST "repos/${GITOPS_REPO}/git/refs" -f ref="refs/heads/${branch}" -f sha="${main_sha}" >/dev/null
+          gh api -X PUT "repos/${GITOPS_REPO}/contents/${OVERLAY}" \
+            -f message="chore(dev): promote kaveri-boutique ${short} to DEV" \
+            -f branch="${branch}" -f sha="${blob_sha}" \
+            -f content="$(base64 -w0 kustomization.yaml)" >/dev/null
+          {
+            echo "Automated DEV promotion (ADR-0017) by kaveri-promoter-utkarsh[bot]."
+            echo
+            echo "- Source: ${SRC_REPO}@${SRC_SHA}"
+            echo "- CI run: ${RUN_URL}"
+            echo
+            echo "| Service | From | To |"
+            echo "|---|---|---|"
+            printf '%s' "$rows"
+            echo
+            echo "Rollback: revert this PR's squash commit through a PR (git revert)."
+          } > body.md
+          url=$(gh pr create --repo "${GITOPS_REPO}" --base main --head "${branch}" \
+            --title "chore(dev): promote kaveri-boutique ${short} to DEV" --body-file body.md)
+          gh pr merge "$url" --auto --squash || gh pr merge "$url" --squash
+          { echo "### DEV promotion PR: ${url}"; echo; cat body.md; } >> "$GITHUB_STEP_SUMMARY"
